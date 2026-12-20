@@ -3,6 +3,11 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 import { calculateDocumentReadiness } from "@/lib/document-readiness";
 import type { VerificationStatus } from "@/lib/document-verification";
+import {
+  appendFileSelections,
+  applyFileSelectionResult,
+  removeFileSelection,
+} from "@/lib/file-selection";
 
 const workflowSteps = [
   { id: "issue", label: "Describe your problem" },
@@ -371,7 +376,11 @@ export default function LegalAssistancePage() {
     );
   };
 
-  const handleFiles = async (documentType: string, event: ChangeEvent<HTMLInputElement>) => {
+  const handleFiles = async (
+    documentType: string,
+    event: ChangeEvent<HTMLInputElement>,
+    replaceExisting = false,
+  ) => {
     const generation = workflowGeneration.current;
     const selectedFiles = Array.from(event.target.files ?? []);
     const additions = selectedFiles.map((file) => {
@@ -414,7 +423,7 @@ export default function LegalAssistancePage() {
         return file;
       });
 
-    setFiles((current) => [...current, ...uniqueAdditions]);
+    setFiles((current) => appendFileSelections(current, uniqueAdditions));
     setUploadError("");
     event.target.value = "";
 
@@ -451,7 +460,7 @@ export default function LegalAssistancePage() {
             if (generation !== workflowGeneration.current) return;
             const result = payload.files[0];
             const isReceived = result.uploadStatus === "received";
-            const processingStatus =
+            const processingStatus: FileSelection["processingStatus"] =
               result.status === "processed"
                 ? "processed"
                 : result.status === "unreadable"
@@ -460,40 +469,38 @@ export default function LegalAssistancePage() {
             const message = result.error
               ?? `Text extracted (${result.extractedTextLength.toLocaleString()} characters). The type check is preliminary and does not assess legal relevance or authenticity.`;
 
+            const processedSelection = {
+              ...selectedFile,
+              uploadStatus: isReceived ? ("uploaded" as const) : ("error" as const),
+              processingStatus,
+              extractedTextLength: result.extractedTextLength,
+              extractedTextPreview: result.extractedText
+                ? result.extractedText.slice(0, maxExtractedTextPreviewLength)
+                : "",
+              verificationStatus: result.verificationStatus,
+              verificationExplanation: result.verificationExplanation,
+              message,
+            };
             setFiles((current) =>
-              current.map((item) =>
-                item.id === selectedFile.id
-                  ? {
-                      ...item,
-                      uploadStatus: isReceived ? "uploaded" : "error",
-                      processingStatus,
-                      extractedTextLength: result.extractedTextLength,
-                      extractedTextPreview: result.extractedText
-                        ? result.extractedText.slice(0, maxExtractedTextPreviewLength)
-                        : "",
-                      verificationStatus: result.verificationStatus,
-                      verificationExplanation: result.verificationExplanation,
-                      message,
-                    }
-                  : item,
+              applyFileSelectionResult(
+                current,
+                processedSelection,
+                replaceExisting,
               ),
             );
           } catch (uploadFailure) {
             if (generation !== workflowGeneration.current) return;
+            const failedSelection = {
+              ...selectedFile,
+              uploadStatus: "error" as const,
+              processingStatus: "error" as const,
+              message:
+                uploadFailure instanceof Error
+                  ? uploadFailure.message
+                  : "The file could not be uploaded or processed. Please try again.",
+            };
             setFiles((current) =>
-              current.map((item) =>
-                item.id === selectedFile.id
-                  ? {
-                      ...item,
-                      uploadStatus: "error",
-                      processingStatus: "error",
-                      message:
-                        uploadFailure instanceof Error
-                          ? uploadFailure.message
-                          : "The file could not be uploaded or processed. Please try again.",
-                    }
-                  : item,
-              ),
+              applyFileSelectionResult(current, failedSelection, replaceExisting),
             );
           }
         }),
@@ -799,6 +806,11 @@ export default function LegalAssistancePage() {
               {relevantDocuments.map((document, index) => {
                 const isAvailable = availableDocuments.includes(document);
                 const status = getDocumentUploadStatus(document);
+                const uploadedFiles = files.filter(
+                  (file) =>
+                    file.documentType === document &&
+                    file.uploadStatus === "uploaded",
+                );
                 const inputId = `checklist-file-${index}`;
                 return (
                   <article className="checklist-card" key={document}>
@@ -823,8 +835,35 @@ export default function LegalAssistancePage() {
                         className="visually-hidden-file-input"
                         type="file"
                         accept=".pdf,application/pdf"
-                        onChange={(event) => handleFiles(document, event)}
+                        onChange={(event) =>
+                          handleFiles(
+                            document,
+                            event,
+                            status !== "Not uploaded" && status !== "Upload failed",
+                          )
+                        }
                       />
+                      {uploadedFiles.length > 0 && (
+                        <ul className="file-status-list checklist-uploaded-files">
+                          {uploadedFiles.map((file) => (
+                            <li key={file.id}>
+                              <span className="file-status-name">{file.name}</span>
+                              <button
+                                type="button"
+                                className="remove-file-button"
+                                onClick={() =>
+                                  setFiles((current) =>
+                                    removeFileSelection(current, file.id),
+                                  )
+                                }
+                                aria-label={`Remove ${file.name} for ${document}`}
+                              >
+                                Remove
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
                   </article>
                 );
@@ -944,7 +983,11 @@ export default function LegalAssistancePage() {
                               <button
                                 type="button"
                                 className="remove-file-button"
-                                onClick={() => setFiles((current) => current.filter((item) => item.id !== file.id))}
+                                onClick={() =>
+                                  setFiles((current) =>
+                                    removeFileSelection(current, file.id),
+                                  )
+                                }
                                 aria-label={`Remove ${file.name} for ${document}`}
                               >
                                 {file.verificationStatus === "mismatch" ||
@@ -984,7 +1027,11 @@ export default function LegalAssistancePage() {
                       <button
                         type="button"
                         className="remove-file-button"
-                        onClick={() => setFiles((current) => current.filter((item) => item.id !== file.id))}
+                        onClick={() =>
+                          setFiles((current) =>
+                            removeFileSelection(current, file.id),
+                          )
+                        }
                         aria-label={`Remove ${file.name}`}
                       >
                         Remove

@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --test src/lib/document-verification.test.ts src/app/api/process-documents/route.test.ts"
+    "test": "node --experimental-strip-types --test src/lib/document-verification.test.ts src/lib/file-selection.test.ts src/app/api/process-documents/route.test.ts"
   },
   "dependencies": {
     "next": "16.4.3",
