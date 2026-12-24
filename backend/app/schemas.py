@@ -54,6 +54,22 @@ class AnalyzeRequest(BaseModel):
         return value
 
 
+class EvidenceDocument(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    documentType: str = Field(min_length=1, max_length=200)
+    extractionStatus: Literal["success", "partial", "failed"]
+    verificationStatus: Literal["matched", "needs_review", "mismatch", "unreadable"]
+    text: str = Field(default="", max_length=100_000)
+
+
+class EvidenceRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    complaint: str = Field(min_length=1, max_length=5000)
+    requiredDocuments: list[str] = Field(max_length=10)
+    documents: list[EvidenceDocument] = Field(default_factory=list, max_length=10)
+
+
 class AnalysisResponse(BaseModel):
     success: bool
     demo: Literal[True] = True

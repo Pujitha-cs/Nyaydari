@@ -8,9 +8,11 @@ from app.schemas import (
     AnalyzeRequest,
     AnalysisResponse,
     DocumentInformation,
+    EvidenceRequest,
     LegalProvision,
 )
 from services.classifier import classify_issue
+from services.evidence import assess_evidence
 from services.llm import (
     GeneratedAnalysis,
     LLMServiceError,
@@ -301,4 +303,13 @@ async def analyze_issue(payload: AnalyzeRequest) -> AnalysisResponse:
             "NyayaDari provides general legal information, not legal advice or a verified "
             "legal assessment. Consult a qualified legal professional about your situation."
         ),
+    )
+
+
+@router.post("/assess-evidence", tags=["evidence"])
+def assess_uploaded_evidence(payload: EvidenceRequest) -> dict:
+    return assess_evidence(
+        payload.complaint,
+        payload.requiredDocuments,
+        [document.model_dump() for document in payload.documents],
     )

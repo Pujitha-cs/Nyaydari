@@ -72,6 +72,17 @@ type IssueAnalysis = {
   error: string | null;
 };
 
+type Evidence = {
+  readiness: number | null;
+  documents: {
+    name: string;
+    documentType: string;
+    relevance: "relevant" | "partially_relevant" | "not_relevant" | "cannot_assess";
+    strength: number;
+    reasons: string[];
+  }[];
+};
+
 type FileSelection = {
   id: string;
   fingerprint: string;
@@ -87,6 +98,7 @@ type FileSelection = {
   textLength: number;
   extractedTextLength: number;
   extractedTextPreview: string;
+  extractedText: string;
   verificationStatus: VerificationStatus | null;
   verificationExplanation: string;
   message: string;
@@ -293,6 +305,7 @@ export default function LegalAssistancePage() {
   const [uploadError, setUploadError] = useState("");
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [hasAnalyzedDocuments, setHasAnalyzedDocuments] = useState(false);
+  const [evidence, setEvidence] = useState<(Evidence & { key: string }) | null>(null);
   const [aidState, setAidState] = useState("");
   const workflowGeneration = useRef(0);
 
@@ -409,6 +422,7 @@ export default function LegalAssistancePage() {
         textLength: 0,
         extractedTextLength: 0,
         extractedTextPreview: "",
+        extractedText: "",
         verificationStatus: null,
         verificationExplanation: "",
         message: message || "Uploading for text extraction and OCR…",
@@ -496,6 +510,7 @@ export default function LegalAssistancePage() {
               extractedTextPreview: result.extractedText
                 ? result.extractedText.slice(0, maxExtractedTextPreviewLength)
                 : "",
+              extractedText: result.extractedText ?? "",
               verificationStatus: result.verificationStatus,
               verificationExplanation: result.verificationExplanation,
               message,
@@ -592,6 +607,29 @@ export default function LegalAssistancePage() {
       }
 
       if (generation !== workflowGeneration.current) return;
+      const evidenceFiles = files.filter(
+        (file) => file.uploadStatus === "uploaded" && availableDocuments.includes(file.documentType),
+      );
+      const evidenceResponse = await fetch("/api/assess-evidence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          complaint: submittedProblem,
+          requiredDocuments: payload.requiredDocuments,
+          documents: evidenceFiles.map((file) => ({
+            name: file.name,
+            documentType: file.documentType,
+            extractionStatus: file.extractionStatus,
+            verificationStatus: file.verificationStatus ?? "unreadable",
+            text: file.extractedText,
+          })),
+        }),
+      });
+      if (!evidenceResponse.ok) throw new Error("Evidence assessment failed.");
+      const assessed = (await evidenceResponse.json()) as Evidence;
+
+      if (generation !== workflowGeneration.current) return;
+      setEvidence({ ...assessed, key: evidenceFiles.map((file) => file.id).join("|") });
       setIssueAnalysis(payload);
       setHasAnalyzedDocuments(true);
       setStage("assessment");
@@ -623,7 +661,16 @@ export default function LegalAssistancePage() {
       })),
   );
   const missingRecommendedDocuments = readiness.documents.missing;
-  const documentCompleteness = readiness.percentage;
+  // Scores are shown only while they still describe the files on screen.
+  const currentEvidence =
+    evidence?.key ===
+    files
+      .filter((file) => file.uploadStatus === "uploaded" && availableDocuments.includes(file.documentType))
+      .map((file) => file.id)
+      .join("|")
+      ? evidence
+      : null;
+  const documentCompleteness = currentEvidence?.readiness ?? null;
   const progressStageIndex =
     stage === "issue"
       ? 0
@@ -1159,7 +1206,7 @@ export default function LegalAssistancePage() {
                 <div>
                   <div className="eyebrow"><span /> PRELIMINARY CASE ASSESSMENT</div>
                   <h2>What this demo can—and can&apos;t—tell you.</h2>
-                  <p>This preliminary readiness score counts checklist document types whose extracted text appears to match the requested type. It does not interpret legal relevance.</p>
+                  <p>Readiness reflects how well your documents cover the checklist, relate to your complaint and contain key details.</p>
                 </div>
                 <span className="demo-badge">INITIAL PROCESSING · NOT VERIFIED</span>
               </div>
@@ -1176,7 +1223,7 @@ export default function LegalAssistancePage() {
                       <strong>{file.name} — {file.documentType}</strong>
                       <span>
                         {file.processingStatus === "processed"
-                          ? `${file.extractionMethod === "ocr" ? "OCR" : "PDF text"} ${file.extractionStatus === "partial" ? "partially extracted" : "extracted"} (${file.extractedTextLength.toLocaleString()} characters) · not analyzed for legal relevance · authenticity not verified`
+                          ? `${file.extractionMethod === "ocr" ? "OCR" : "PDF text"} ${file.extractionStatus === "partial" ? "partially extracted" : "extracted"} (${file.extractedTextLength.toLocaleString()} characters) · authenticity not verified`
                           : file.processingStatus === "unreadable"
                             ? `Unreadable: ${file.message}`
                             : `Text extraction failed: ${file.message}`}
@@ -1194,13 +1241,26 @@ export default function LegalAssistancePage() {
                   Extracted text is not interpreted for legal meaning. Files with upload errors are listed in the upload stage and are not counted as received.
                 </p>
               </article>
+              {currentEvidence && (
+                <article className="result-card result-wide">
+                  <div className="result-label">EVIDENCE RELEVANCE AND STRENGTH</div>
+                  <ul className="analysis-file-list">
+                    {currentEvidence.documents.map((item) => (
+                      <li key={`${item.name}-${item.documentType}`}>
+                        <strong>{item.name}: {item.relevance.replace(/_/g, " ")} · strength {item.strength}/100</strong>
+                        <span>{item.reasons.join(" ")}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </article>
+              )}
               <div className="results-grid assessment-grid">
                 <article className="result-card result-featured">
                   <div className="result-label">DOCUMENT COMPLETENESS</div>
                   {documentCompleteness === null ? (
                     <>
                       <h3 className="readiness-title">Assessment unavailable</h3>
-                      <p className="result-body">No recommended checklist was returned, so document completeness cannot be calculated.</p>
+                      <p className="result-body">No current score. Continue to Assessment again after changing files.</p>
                     </>
                   ) : (
                     <div className="readiness-display">
@@ -1396,7 +1456,7 @@ export default function LegalAssistancePage() {
             </article>
             <article className="result-card result-wide">
               <div className="result-label">DOCUMENT ANALYSIS FINDINGS</div>
-              <p className="result-body">Document type checks are preliminary and based on extracted text. The system does not determine whether an individual document is relevant evidence, prove an allegation, or verify authenticity or legal validity. OCR may contain errors.</p>
+              <p className="result-body">Document type checks are preliminary and based on extracted text. Relevance and strength are automated text-based estimates. They do not prove an allegation or verify authenticity or legal validity. OCR may contain errors.</p>
             </article>
             <article className="result-card result-featured">
               <div className="result-label">LEGAL OUTCOME</div>
