@@ -25,6 +25,108 @@ prediction returns no category-specific checklist or next steps and asks for mor
 `FRONTEND_ORIGINS` in `.env` is a comma-separated list of allowed browser origins. The
 example enables the common local Next.js addresses.
 
+## Qwen-assisted analysis
+
+`POST /analyze` classifies the issue, retrieves matching curated records from
+`data/legal_knowledge.json`, and sends the issue, retrieved records, and at most ten
+document text previews (up to 1,200 characters each) to the configured inference endpoint.
+Only retrieved record metadata is used for legal citations and source links. If the endpoint
+is missing, unavailable, times out, or returns invalid output, the API still returns the
+classification, retrieved source records, and general next steps with an explicit fallback
+status.
+
+Set these variables in `backend/.env`; keep the API key out of frontend environment files:
+
+```text
+LLM_ENDPOINT_URL=https://<your-reachable-colab-host>/v1/chat/completions
+LLM_API_KEY=<same-private-key-configured-in-colab>
+LLM_MODEL=goasty/Qwen3-4B-Indian-Law
+LLM_TIMEOUT_SECONDS=75
+```
+
+The endpoint contract is an authenticated, non-streaming OpenAI-compatible chat-completion
+request: a JSON body containing `model`, `messages`, `temperature`, and `max_tokens`, with
+`Authorization: Bearer <LLM_API_KEY>`. It must return
+`{"choices":[{"message":{"content":"<model response text>"}}]}`. The model response text
+must be the JSON object described in `services/llm.py`; its document IDs must come from the
+retrieved records. The API rejects incomplete output, unrecognized record IDs, and
+section citations or URLs emitted by the model.
+
+If the model is already loaded in a Colab notebook as `model` and `tokenizer`, this minimal
+cell serves that model on port 8000. Set `NYAYDARI_LLM_API_KEY` through Colab's secret
+management before running it. Expose port 8000 using the tunnel of your choice, then set
+`LLM_ENDPOINT_URL` to the actual tunnel URL followed by `/v1/chat/completions`; no public
+tunnel URL is provided by this project.
+
+```python
+import hmac
+import os
+import threading
+
+import torch
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+expected_key = os.environ.get("NYAYDARI_LLM_API_KEY")
+if not expected_key:
+    raise RuntimeError("Set NYAYDARI_LLM_API_KEY using Colab secret management.")
+
+app = FastAPI()
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatRequest(BaseModel):
+    model: str
+    messages: list[ChatMessage]
+    temperature: float = 0.2
+    max_tokens: int = 1200
+
+
+@app.post("/v1/chat/completions")
+def chat_completion(
+    request: ChatRequest,
+    authorization: str | None = Header(default=None),
+):
+    supplied_key = (authorization or "").removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(supplied_key, expected_key):
+        raise HTTPException(status_code=401, detail="Invalid API key.")
+
+    messages = [message.dict() for message in request.messages]
+    input_ids = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        return_tensors="pt",
+    ).to(model.device)
+    with torch.inference_mode():
+        output = model.generate(
+            input_ids,
+            max_new_tokens=min(max(request.max_tokens, 1), 1200),
+            do_sample=False,
+        )
+    content = tokenizer.decode(
+        output[0, input_ids.shape[-1]:],
+        skip_special_tokens=True,
+    )
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+
+threading.Thread(
+    target=lambda: uvicorn.run(app, host="0.0.0.0", port=8000, log_level="warning"),
+    daemon=True,
+).start()
+```
+
+The Colab process and tunnel must remain running during the demonstration. The model is not
+downloaded or loaded by the local backend. Do not send information that users do not want
+transmitted to the configured inference host.
+
 ## Complaint classifier (baseline ML)
 
 The standalone classifier uses scikit-learn TF-IDF unigram/bigram features and logistic

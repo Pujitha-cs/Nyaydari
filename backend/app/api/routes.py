@@ -1,9 +1,28 @@
+import asyncio
+import json
+from typing import Literal
+
 from fastapi import APIRouter, HTTPException
 
-from app.schemas import AnalyzeRequest, AnalysisResponse
+from app.schemas import (
+    AnalyzeRequest,
+    AnalysisResponse,
+    DocumentInformation,
+    LegalProvision,
+)
 from services.classifier import classify_issue
+from services.llm import (
+    GeneratedAnalysis,
+    LLMServiceError,
+    generate_analysis,
+    parse_generated_analysis,
+)
+from services.rag import retrieve_legal_knowledge
 
 router = APIRouter()
+LLMResponseStatus = Literal[
+    "generated", "not_configured", "unavailable", "invalid_response", "not_used"
+]
 
 DOCUMENT_RECOMMENDATIONS = {
     "employment": [
@@ -44,6 +63,98 @@ CATEGORY_NEXT_STEPS = {
     ],
 }
 
+LLM_STATUS_MESSAGES = {
+    "not_configured": (
+        "The AI service is not configured. Retrieved legal sources and general guidance are shown "
+        "without an AI-generated explanation."
+    ),
+    "unavailable": (
+        "The AI service could not complete the request. Retrieved legal sources and "
+        "general guidance are shown without an AI-generated explanation."
+    ),
+    "invalid_response": (
+        "The AI service returned an incomplete or unsupported response. Retrieved legal "
+        "sources and general guidance are shown without that response."
+    ),
+}
+
+
+def _document_information(payload: AnalyzeRequest) -> list[DocumentInformation]:
+    return [
+        DocumentInformation(
+            name=document.name,
+            documentType=document.documentType,
+            extractionStatus=document.extractionStatus,
+            verificationStatus=document.verificationStatus,
+            textLength=document.textLength,
+            warning=document.warning,
+        )
+        for document in payload.documents
+    ]
+
+
+def _legal_provisions(
+    records: list[dict[str, object]],
+    generated: GeneratedAnalysis | None,
+) -> list[LegalProvision]:
+    explanations = (
+        {
+            item.document_id: item.explanation
+            for item in generated.provision_explanations
+        }
+        if generated
+        else {}
+    )
+    return [
+        LegalProvision(
+            documentId=str(record["document_id"]),
+            title=str(record["title"]),
+            citation=str(record["citation"]),
+            section=str(record["section"]),
+            sourceUrl=str(record["source_url"]),
+            jurisdiction=str(record["jurisdiction"]),
+            text=str(record["text"]),
+            explanation=explanations.get(str(record["document_id"]), ""),
+        )
+        for record in records
+    ]
+
+
+def _limitations(
+    payload: AnalyzeRequest, has_retrieved_records: bool
+) -> list[str]:
+    limitations = [
+        "This is general information, not legal advice or a verified legal assessment.",
+        "No likelihood of success, case duration, or legal cost is predicted.",
+    ]
+    if not has_retrieved_records:
+        limitations.append(
+            "No verified legal provisions were retrieved, so provision-specific analysis "
+            "is unavailable."
+        )
+    if payload.documents:
+        limitations.append(
+            "Uploaded-document text is user-provided and may contain extraction or OCR "
+            "errors; authenticity and legal validity are not verified."
+        )
+    return limitations
+
+
+def _llm_prompt(payload: AnalyzeRequest, category: str) -> str:
+    prompt_content = {
+        "task": (
+            "Summarize the issue, explain the limited relevance of retrieved provisions, "
+            "identify useful missing information, and give ordered, general next steps."
+        ),
+        "issue": payload.issue,
+        "predicted_category": category,
+        "jurisdiction": payload.jurisdiction,
+        "documents": [
+            document.model_dump() for document in payload.documents
+        ],
+    }
+    return json.dumps(prompt_content, ensure_ascii=False)
+
 
 @router.post("/analyze", response_model=AnalysisResponse, tags=["analysis"])
 async def analyze_issue(payload: AnalyzeRequest) -> AnalysisResponse:
@@ -65,6 +176,10 @@ async def analyze_issue(payload: AnalyzeRequest) -> AnalysisResponse:
 
     category = classification.category
     if category not in DOCUMENT_RECOMMENDATIONS:
+        explanation = (
+            "The classifier marked this result as uncertain. No category-specific "
+            "documents or next steps are provided. Add more details and try again."
+        )
         return AnalysisResponse(
             success=True,
             originalIssue=payload.issue,
@@ -75,15 +190,81 @@ async def analyze_issue(payload: AnalyzeRequest) -> AnalysisResponse:
                 "The complaint could not be categorized reliably. Please provide more "
                 "details about what happened, who was involved, and the relevant documents."
             ),
-            explanation=(
-                "The classifier marked this result as uncertain. No category-specific "
-                "documents or next steps are provided. Add more details and try again."
+            explanation=explanation,
+            caseSummary=explanation,
+            legalRelevance=(
+                "No verified legal provisions were retrieved because the issue category "
+                "is uncertain."
+            ),
+            documentInformation=_document_information(payload),
+            missingInformation=[
+                "Add details about what happened, who was involved, and relevant dates."
+            ],
+            limitations=_limitations(payload, has_retrieved_records=False),
+            llmStatus="not_used",
+            llmMessage=(
+                "The AI service was not called because the issue category could not be identified "
+                "reliably."
             ),
             disclaimer=(
                 "NyayaDari provides preliminary legal information, not professional legal "
                 "advice. Consult a qualified legal professional about your situation."
             ),
         )
+
+    records = retrieve_legal_knowledge(payload.issue, category=category)
+    generated: GeneratedAnalysis | None = None
+    llm_status: LLMResponseStatus = "not_used"
+    llm_message = (
+        "No verified legal provisions were retrieved, so the AI service was not asked to provide "
+        "a provision-specific explanation."
+    )
+
+    if records:
+        context = [
+            json.dumps(record, ensure_ascii=False)
+            for record in records
+        ]
+        try:
+            response_text = await asyncio.to_thread(
+                generate_analysis,
+                _llm_prompt(payload, category),
+                context,
+            )
+            generated = parse_generated_analysis(
+                response_text,
+                {str(record["document_id"]) for record in records},
+            )
+            llm_status = "generated"
+            llm_message = (
+                "AI-generated explanations are shown separately from the retrieved "
+                "source records. Citations and URLs come from the retrieved records."
+            )
+        except LLMServiceError as error:
+            llm_status = error.status
+            llm_message = LLM_STATUS_MESSAGES[error.status]
+
+    case_summary = (
+        generated.issue_summary
+        if generated
+        else (
+            f"AI-generated summary unavailable. The classifier grouped this complaint "
+            f"under {category.replace('_', ' ')}."
+        )
+    )
+    legal_relevance = (
+        generated.legal_relevance
+        if generated
+        else (
+            "AI-generated legal relevance explanation unavailable. Review the retrieved "
+            "source text below; it does not establish that a violation occurred."
+            if records
+            else (
+                "No verified legal provisions were retrieved for this issue, so a "
+                "provision-specific explanation is unavailable."
+            )
+        )
+    )
 
     return AnalysisResponse(
         success=True,
@@ -92,16 +273,32 @@ async def analyze_issue(payload: AnalyzeRequest) -> AnalysisResponse:
         category=category,
         confidence=classification.confidence,
         identifiedIssue=f"Predicted complaint category: {category}.",
-        requiredDocuments=DOCUMENT_RECOMMENDATIONS[category],
-        nextSteps=CATEGORY_NEXT_STEPS[category],
-        explanation=(
-            "A machine-learning classifier predicted this category. This is classification "
-            "only. Suggested documents are general, preliminary examples, not mandatory "
-            "legal requirements. Legal analysis, document review, retrieval-augmented "
-            "generation (RAG), and LLM assistance are not implemented."
+        caseSummary=case_summary,
+        legalRelevance=legal_relevance,
+        legalProvisions=_legal_provisions(records, generated),
+        documentInformation=_document_information(payload),
+        missingInformation=(
+            generated.missing_information
+            if generated
+            else ["An AI-assisted review of missing information is unavailable."]
         ),
+        requiredDocuments=DOCUMENT_RECOMMENDATIONS[category],
+        nextSteps=(
+            generated.recommended_next_steps
+            if generated
+            else CATEGORY_NEXT_STEPS[category]
+        ),
+        explanation=(
+            "A machine-learning classifier predicted this category. Retrieved legal "
+            "records are provided as source material, and any AI explanation is "
+            "preliminary. Suggested documents are general examples, not mandatory "
+            "requirements."
+        ),
+        limitations=_limitations(payload, has_retrieved_records=bool(records)),
+        llmStatus=llm_status,
+        llmMessage=llm_message,
         disclaimer=(
-            "Automated category classification only; this is not legal advice or a verified "
+            "NyayaDari provides general legal information, not legal advice or a verified "
             "legal assessment. Consult a qualified legal professional about your situation."
         ),
     )

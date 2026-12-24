@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, useRef, useState } from "react";
 import { calculateDocumentReadiness } from "@/lib/document-readiness";
 import type { VerificationStatus } from "@/lib/document-verification";
 import {
@@ -16,12 +16,40 @@ const workflowSteps = [
   { id: "summary", label: "Review your summary" },
 ] as const;
 
-const acceptedExtensions = [".pdf"];
-const acceptedMimeTypes = new Set(["application/pdf"]);
+const acceptedMimeTypes: Record<string, readonly string[]> = {
+  ".pdf": ["application/pdf"],
+  ".jpg": ["image/jpeg", "image/pjpeg"],
+  ".jpeg": ["image/jpeg", "image/pjpeg"],
+  ".png": ["image/png"],
+};
 const maxFileSize = 10 * 1024 * 1024;
 const maxExtractedTextPreviewLength = 1200;
 
 type WorkflowStage = "issue" | "documents" | "upload" | "assessment" | "summary" | "legalAid";
+type LLMStatus =
+  | "generated"
+  | "not_configured"
+  | "unavailable"
+  | "invalid_response"
+  | "not_used";
+type LegalProvision = {
+  documentId: string;
+  title: string;
+  citation: string;
+  section: string;
+  sourceUrl: string;
+  jurisdiction: string;
+  text: string;
+  explanation: string;
+};
+type DocumentInformation = {
+  name: string;
+  documentType: string | null;
+  extractionStatus: "success" | "partial" | "failed";
+  verificationStatus: VerificationStatus | null;
+  textLength: number;
+  warning: string | null;
+};
 type IssueAnalysis = {
   success: boolean;
   demo: boolean;
@@ -30,8 +58,16 @@ type IssueAnalysis = {
   category: string | null;
   identifiedIssue: string | null;
   explanation: string;
+  caseSummary: string;
+  legalRelevance: string;
+  legalProvisions: LegalProvision[];
+  documentInformation: DocumentInformation[];
+  missingInformation: string[];
   requiredDocuments: string[];
   nextSteps: string[];
+  limitations: string[];
+  llmStatus: LLMStatus;
+  llmMessage: string | null;
   disclaimer: string;
   error: string | null;
 };
@@ -45,6 +81,10 @@ type FileSelection = {
   documentType: string;
   uploadStatus: "uploading" | "uploaded" | "error";
   processingStatus: "processing" | "processed" | "unreadable" | "error";
+  extractionMethod: "pdf_text" | "ocr" | null;
+  extractionStatus: "success" | "partial" | "failed";
+  warning: string | null;
+  textLength: number;
   extractedTextLength: number;
   extractedTextPreview: string;
   verificationStatus: VerificationStatus | null;
@@ -57,8 +97,12 @@ type ProcessDocumentResult = {
   documentType: string | null;
   uploadStatus: "received" | "rejected";
   status: "processed" | "unreadable" | "error";
-  extractedTextLength: number;
+  extractionMethod: "pdf_text" | "ocr" | null;
+  extractionStatus: "success" | "partial" | "failed";
   extractedText: string | null;
+  warning: string | null;
+  textLength: number;
+  extractedTextLength: number;
   extractedTextTruncated: boolean;
   verificationStatus: VerificationStatus;
   verificationExplanation: string;
@@ -109,86 +153,6 @@ function getVerificationLabel(status: VerificationStatus) {
   return labels[status];
 }
 
-function getIssueExplanation(issue: string, category: string | null | undefined) {
-  const examplesByCategory: Record<string, { pattern: RegExp; topic: string; records: string }[]> = {
-    rental_property: [
-      {
-        pattern: /\b(security deposit|rental deposit|deposit)\b/i,
-        topic: "a rental security deposit",
-        records: "your rental agreement, deposit payment record, move-out details, and messages with the landlord",
-      },
-      {
-        pattern: /\b(evict(?:ion)?|vacat(?:e|ion)|forced to leave|lock(?:ed)? out|leave the (?:home|house|apartment|property))\b/i,
-        topic: "a tenancy or request to leave a rented property",
-        records: "your rental agreement, notices or messages, and relevant dates",
-      },
-      {
-        pattern: /\b(repair|maintenance|leak|broken|unsafe|mould|mold|damp|fix)\b/i,
-        topic: "repairs or maintenance at a rented property",
-        records: "your rental agreement, repair requests, photographs, and responses",
-      },
-      {
-        pattern: /\b(rent|rental agreement|lease|tenan(?:t|cy)|landlord|property manager)\b/i,
-        topic: "a rental agreement or tenancy matter",
-        records: "your rental agreement, payment records, notices, and relevant messages",
-      },
-    ],
-    employment: [
-      {
-        pattern: /\b(final (?:wages?|salary|pay|settlement)|last (?:wages?|salary|pay)|resign(?:ed|ation)?|left (?:my )?job)\b/i,
-        topic: "final wages or payment after leaving a job",
-        records: "your employment records, final payslips, resignation communications, and payment records",
-      },
-      {
-        pattern: /\b(unpaid|withheld|delayed|missing|not paid|late)\b.{0,50}\b(salary|wages?|pay|payment)\b|\b(salary|wages?|pay|payment)\b.{0,50}\b(unpaid|withheld|delayed|missing|not paid|late)\b/i,
-        topic: "salary or wages that you say have not been paid",
-        records: "your employment records, payslips, attendance records, and messages about payment",
-      },
-      {
-        pattern: /\b(terminat(?:ed|ion)|dismiss(?:ed|al)|fired|removed from (?:my )?(?:job|position))\b/i,
-        topic: "a concern about the end of your employment",
-        records: "your employment records and communications about the decision",
-      },
-      {
-        pattern: /\b(workplace|employer|employee|manager|supervisor|job|work)\b/i,
-        topic: "a workplace or employment matter",
-        records: "your employment records and relevant workplace communications",
-      },
-    ],
-    consumer: [
-      {
-        pattern: /\b(refund|reimburse(?:ment)?|money back|return(?:ed)? (?:the )?(?:product|item|order))\b/i,
-        topic: "a refund or payment return request",
-        records: "your receipt or order confirmation, payment record, return details, and messages with the provider",
-      },
-      {
-        pattern: /\b(defect(?:ive)?|damaged|broken|faulty|not working)\b/i,
-        topic: "a product described as defective or damaged",
-        records: "your receipt, product details, photographs, and messages with the seller",
-      },
-      {
-        pattern: /\b(not delivered|never arrived|missing (?:delivery|order|package)|did not (?:arrive|deliver))\b/i,
-        topic: "a product or service you say was not delivered",
-        records: "your order confirmation, payment record, delivery details, and messages with the provider",
-      },
-      {
-        pattern: /\b(warranty|replacement|repair|service plan)\b/i,
-        topic: "a warranty, repair, or replacement concern",
-        records: "your receipt, warranty or service information, and messages with the provider",
-      },
-    ],
-  };
-
-  const categoryKey = category ?? "";
-  const matchingIssue = examplesByCategory[categoryKey]?.find(({ pattern }) =>
-    pattern.test(issue),
-  );
-  const topic = matchingIssue?.topic ?? `${getCategoryLabel(categoryKey).toLowerCase()} matter`;
-  const records = matchingIssue?.records ?? "your original complaint and any related records or communications";
-
-  return `Your complaint is grouped under ${getCategoryLabel(categoryKey)} based on its wording. It appears to concern ${topic}. You described: “${issue}” Relevant information may include ${records}.`;
-}
-
 function isProcessDocumentsResponse(value: unknown): value is ProcessDocumentsResponse {
   if (typeof value !== "object" || value === null) return false;
   const response = value as Record<string, unknown>;
@@ -204,6 +168,15 @@ function isProcessDocumentsResponse(value: unknown): value is ProcessDocumentsRe
         (typeof file.documentType === "string" || file.documentType === null) &&
         (file.uploadStatus === "received" || file.uploadStatus === "rejected") &&
         (file.status === "processed" || file.status === "unreadable" || file.status === "error") &&
+        (file.extractionMethod === "pdf_text" ||
+          file.extractionMethod === "ocr" ||
+          file.extractionMethod === null) &&
+        (file.extractionStatus === "success" ||
+          file.extractionStatus === "partial" ||
+          file.extractionStatus === "failed") &&
+        (typeof file.extractedText === "string" || file.extractedText === null) &&
+        (typeof file.warning === "string" || file.warning === null) &&
+        typeof file.textLength === "number" &&
         typeof file.extractedTextLength === "number" &&
         (file.verificationStatus === "matched" ||
           file.verificationStatus === "needs_review" ||
@@ -228,10 +201,57 @@ function isIssueAnalysis(value: unknown): value is IssueAnalysis {
     (typeof response.category === "string" || response.category === null) &&
     (typeof response.identifiedIssue === "string" || response.identifiedIssue === null) &&
     typeof response.explanation === "string" &&
+    typeof response.caseSummary === "string" &&
+    typeof response.legalRelevance === "string" &&
+    Array.isArray(response.legalProvisions) &&
+    response.legalProvisions.every((item) => {
+      if (typeof item !== "object" || item === null) return false;
+      const provision = item as Record<string, unknown>;
+      return (
+        typeof provision.documentId === "string" &&
+        typeof provision.title === "string" &&
+        typeof provision.citation === "string" &&
+        typeof provision.section === "string" &&
+        typeof provision.sourceUrl === "string" &&
+        typeof provision.jurisdiction === "string" &&
+        typeof provision.text === "string" &&
+        typeof provision.explanation === "string"
+      );
+    }) &&
+    Array.isArray(response.documentInformation) &&
+    response.documentInformation.every((item) => {
+      if (typeof item !== "object" || item === null) return false;
+      const document = item as Record<string, unknown>;
+      return (
+        typeof document.name === "string" &&
+        (typeof document.documentType === "string" ||
+          document.documentType === null) &&
+        (document.extractionStatus === "success" ||
+          document.extractionStatus === "partial" ||
+          document.extractionStatus === "failed") &&
+        (document.verificationStatus === "matched" ||
+          document.verificationStatus === "needs_review" ||
+          document.verificationStatus === "mismatch" ||
+          document.verificationStatus === "unreadable" ||
+          document.verificationStatus === null) &&
+        typeof document.textLength === "number" &&
+        (typeof document.warning === "string" || document.warning === null)
+      );
+    }) &&
+    Array.isArray(response.missingInformation) &&
+    response.missingInformation.every((item) => typeof item === "string") &&
     Array.isArray(response.requiredDocuments) &&
     response.requiredDocuments.every((document) => typeof document === "string") &&
     Array.isArray(response.nextSteps) &&
     response.nextSteps.every((step) => typeof step === "string") &&
+    Array.isArray(response.limitations) &&
+    response.limitations.every((item) => typeof item === "string") &&
+    (response.llmStatus === "generated" ||
+      response.llmStatus === "not_configured" ||
+      response.llmStatus === "unavailable" ||
+      response.llmStatus === "invalid_response" ||
+      response.llmStatus === "not_used") &&
+    (typeof response.llmMessage === "string" || response.llmMessage === null) &&
     typeof response.disclaimer === "string" &&
     (typeof response.error === "string" || response.error === null)
   );
@@ -239,12 +259,13 @@ function isIssueAnalysis(value: unknown): value is IssueAnalysis {
 
 function getFileIssue(file: File) {
   const extension = `.${file.name.split(".").pop()?.toLowerCase() ?? ""}`;
+  const expectedMimeTypes = acceptedMimeTypes[extension];
 
-  if (!acceptedExtensions.includes(extension)) {
-    return "Unsupported type. Choose a PDF file.";
+  if (!expectedMimeTypes) {
+    return "Unsupported type. Choose a PDF, JPG, JPEG, or PNG file.";
   }
-  if (file.type && !acceptedMimeTypes.has(file.type)) {
-    return "The file type does not match the accepted PDF format.";
+  if (file.type && !expectedMimeTypes.includes(file.type)) {
+    return "The file type does not match its PDF or image extension.";
   }
   if (file.size === 0) {
     return "This file is empty.";
@@ -274,18 +295,6 @@ export default function LegalAssistancePage() {
   const [hasAnalyzedDocuments, setHasAnalyzedDocuments] = useState(false);
   const [aidState, setAidState] = useState("");
   const workflowGeneration = useRef(0);
-
-  useEffect(() => {
-    if (!isAnalyzing) return;
-
-    const timer = window.setTimeout(() => {
-      setIsAnalyzing(false);
-      setHasAnalyzedDocuments(true);
-      setStage("assessment");
-    }, 900);
-
-    return () => window.clearTimeout(timer);
-  }, [isAnalyzing]);
 
   const handleAnalyzeIssue = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -394,11 +403,15 @@ export default function LegalAssistancePage() {
         documentType,
         uploadStatus: message ? ("error" as const) : ("uploading" as const),
         processingStatus: message ? ("error" as const) : ("processing" as const),
+        extractionMethod: null,
+        extractionStatus: "failed" as const,
+        warning: null,
+        textLength: 0,
         extractedTextLength: 0,
         extractedTextPreview: "",
         verificationStatus: null,
         verificationExplanation: "",
-        message: message || "Uploading to this application for initial PDF text extraction…",
+        message: message || "Uploading for text extraction and OCR…",
       };
     });
 
@@ -466,13 +479,19 @@ export default function LegalAssistancePage() {
                 : result.status === "unreadable"
                   ? "unreadable"
                   : "error";
+            const extractionLabel =
+              result.extractionMethod === "ocr" ? "OCR" : "PDF text extraction";
             const message = result.error
-              ?? `Text extracted (${result.extractedTextLength.toLocaleString()} characters). The type check is preliminary and does not assess legal relevance or authenticity.`;
+              ?? `${extractionLabel} ${result.extractionStatus === "partial" ? "partially extracted" : "completed"} (${result.textLength.toLocaleString()} characters). The type check is preliminary and does not assess legal relevance or authenticity.`;
 
             const processedSelection = {
               ...selectedFile,
               uploadStatus: isReceived ? ("uploaded" as const) : ("error" as const),
               processingStatus,
+              extractionMethod: result.extractionMethod,
+              extractionStatus: result.extractionStatus,
+              warning: result.warning,
+              textLength: result.textLength,
               extractedTextLength: result.extractedTextLength,
               extractedTextPreview: result.extractedText
                 ? result.extractedText.slice(0, maxExtractedTextPreviewLength)
@@ -507,7 +526,7 @@ export default function LegalAssistancePage() {
     );
   };
 
-  const handleAnalyzeDocuments = () => {
+  const handleAnalyzeDocuments = async () => {
     const missingRequirements = available.filter(
       (document) =>
         !files.some(
@@ -525,6 +544,70 @@ export default function LegalAssistancePage() {
     setHasAnalyzedDocuments(false);
     setStage("assessment");
     setIsAnalyzing(true);
+
+    const generation = workflowGeneration.current;
+    const documents = files
+      .filter(
+        (file) =>
+          file.uploadStatus === "uploaded" &&
+          availableDocuments.includes(file.documentType),
+      )
+      .map((file) => ({
+        name: file.name,
+        documentType: file.documentType,
+        extractionStatus: file.extractionStatus,
+        verificationStatus: file.verificationStatus,
+        textPreview: file.extractedTextPreview.slice(0, maxExtractedTextPreviewLength),
+        textLength: file.textLength,
+        warning: file.warning,
+      }));
+
+    try {
+      const response = await fetch("/api/analyze-issue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          issue: submittedProblem,
+          ...(issueAnalysis?.jurisdiction
+            ? { jurisdiction: issueAnalysis.jurisdiction }
+            : {}),
+          documents,
+        }),
+      });
+
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new Error("The analysis service returned an unreadable response.");
+      }
+
+      if (!isIssueAnalysis(payload)) {
+        throw new Error("The analysis service returned an unexpected response.");
+      }
+      if (!response.ok || !payload.success) {
+        throw new Error(
+          payload.error || "The analysis service could not update your summary.",
+        );
+      }
+
+      if (generation !== workflowGeneration.current) return;
+      setIssueAnalysis(payload);
+      setHasAnalyzedDocuments(true);
+      setStage("assessment");
+    } catch (analysisFailure) {
+      if (generation !== workflowGeneration.current) return;
+      setUploadError(
+        analysisFailure instanceof Error
+          ? `We could not update the AI-assisted summary. ${analysisFailure.message} Your issue classification is still available; retry when the service is reachable.`
+          : "We could not update the AI-assisted summary. Your issue classification is still available; retry when the service is reachable.",
+      );
+      setStage("upload");
+    } finally {
+      if (generation === workflowGeneration.current) {
+        setIsAnalyzing(false);
+      }
+    }
   };
 
   const relevantDocuments = issueAnalysis?.requiredDocuments ?? [];
@@ -541,10 +624,6 @@ export default function LegalAssistancePage() {
   );
   const missingRecommendedDocuments = readiness.documents.missing;
   const documentCompleteness = readiness.percentage;
-  const issueExplanation =
-    submittedProblem && issueAnalysis?.category
-      ? getIssueExplanation(submittedProblem, issueAnalysis.category)
-      : "";
   const progressStageIndex =
     stage === "issue"
       ? 0
@@ -574,7 +653,7 @@ export default function LegalAssistancePage() {
       return "Uploaded successfully · Text extracted";
     }
     if (matchingFiles.some((file) => file.processingStatus === "unreadable")) {
-      return "Unreadable PDF";
+      return "Unreadable document";
     }
     if (matchingFiles.some((file) => file.uploadStatus === "error")) {
       return "Upload failed";
@@ -587,7 +666,7 @@ export default function LegalAssistancePage() {
   const getDocumentStatusClass = (status: string) =>
     status === "Not uploaded"
       ? "document-status document-status-pending"
-      : status === "Unreadable PDF" || status === "Upload failed" || status.includes("failed")
+      : status === "Unreadable document" || status === "Upload failed" || status.includes("failed")
         ? "document-status document-status-error"
         : "document-status document-status-success";
   const jurisdictionLabel = issueAnalysis
@@ -655,16 +734,18 @@ export default function LegalAssistancePage() {
             </div>
           </div>
           <section className="case-summary-explanation" aria-labelledby="simple-explanation-title">
-            <h3 id="simple-explanation-title">In simple language</h3>
-            <p>{issueExplanation}</p>
-            <span>This is an automated explanation based on the wording of your complaint.</span>
+            <h3 id="simple-explanation-title">Case summary</h3>
+            <p>{issueAnalysis?.caseSummary}</p>
+            <h3>How retrieved legal information may relate</h3>
+            <p>{issueAnalysis?.legalRelevance}</p>
+            <span>{issueAnalysis?.llmMessage}</span>
           </section>
           <div className="case-summary-jurisdiction">
             <strong>Jurisdiction</strong>
             <span>{jurisdictionLabel || "Not specified"}</span>
           </div>
           <p className="case-summary-disclaimer">
-            This is an automated preliminary explanation based on your complaint, not legal advice or a verified legal assessment. Suggested documents are general examples and may not apply to every situation. Consult a qualified legal professional for advice.
+            This is preliminary information based on a machine-learning category prediction, retrieved legal sources, and optional AI-generated explanations. It is not legal advice or a verified legal assessment. Suggested documents are general examples and may not apply to every situation. Consult a qualified legal professional for advice.
           </p>
         </section>
       )}
@@ -752,11 +833,11 @@ export default function LegalAssistancePage() {
                   {!isSubmittingIssue && <span aria-hidden="true">→</span>}
                 </button>
                 <p className="form-footnote">
-                  Your issue is sent to this application&apos;s API for preliminary machine-learning classification. It is not sent to an external AI service.
+                  Your issue is sent to this application&apos;s API for classification and legal-source retrieval. If configured, it may also be sent to a remote AI inference endpoint. Avoid sharing highly sensitive information.
                 </p>
                 {isSubmittingIssue && (
                   <p className="form-footnote" role="status" aria-live="polite">
-                    Requesting a demo analysis. Please wait.
+                    Classifying the issue, retrieving source material, and preparing any available AI explanation. Please wait.
                   </p>
                 )}
               </section>
@@ -828,13 +909,13 @@ export default function LegalAssistancePage() {
                     <div className="checklist-card-actions">
                       <span className={getDocumentStatusClass(status)}>{status}</span>
                       <label className="button button-secondary checklist-upload-button" htmlFor={inputId}>
-                        {status === "Not uploaded" || status === "Upload failed" ? "Upload PDF" : "Replace PDF"}
+                        {status === "Not uploaded" || status === "Upload failed" ? "Upload file" : "Replace file"}
                       </label>
                       <input
                         id={inputId}
                         className="visually-hidden-file-input"
                         type="file"
-                        accept=".pdf,application/pdf"
+                        accept=".pdf,application/pdf,.jpg,.jpeg,image/jpeg,.png,image/png"
                         onChange={(event) =>
                           handleFiles(
                             document,
@@ -904,11 +985,11 @@ export default function LegalAssistancePage() {
               <h2 id="upload-title">Add the files you selected.</h2>
               <p>Choose files that correspond to the checklist. You can return and change your selections at any time.</p>
             </div>
-            <span className="demo-badge">INITIAL PDF PROCESSING</span>
+            <span className="demo-badge">INITIAL DOCUMENT PROCESSING</span>
           </div>
           <div className="sample-alert" role="note">
             <span aria-hidden="true">ⓘ</span>
-            <span><strong>Initial server-side PDF processing.</strong> Selected PDFs are sent to this application for text extraction and are not saved permanently. Extracted text does not verify authenticity or establish whether a legal claim will succeed. A qualified legal professional must review the evidence. OCR is not performed. Avoid uploading highly sensitive information.</span>
+            <span><strong>Initial server-side document processing.</strong> Selected PDFs and images are sent to this application for text extraction or OCR and are not saved permanently. When you continue, up to 1,200 characters of extracted text per selected document may also be sent to the configured remote AI endpoint. OCR can make recognition errors; extraction does not verify authenticity or establish whether a legal claim will succeed. Avoid uploading information you do not want sent to that endpoint.</span>
           </div>
           <article className="result-card upload-stage-card">
             <div className="upload-counts" aria-live="polite">
@@ -930,13 +1011,13 @@ export default function LegalAssistancePage() {
                           <span className={getDocumentStatusClass(status)}>{status}</span>
                         </div>
                         <label className="button button-secondary upload-file-button" htmlFor={`document-file-${index}`}>
-                          {isComplete ? "Add another file" : "Choose PDF"}
+                          {isComplete ? "Add another file" : "Choose file"}
                         </label>
                         <input
                           id={`document-file-${index}`}
                           className="visually-hidden-file-input"
                           type="file"
-                          accept=".pdf,application/pdf"
+                          accept=".pdf,application/pdf,.jpg,.jpeg,image/jpeg,.png,image/png"
                           onChange={(event) => handleFiles(document, event)}
                         />
                       </div>
@@ -951,11 +1032,16 @@ export default function LegalAssistancePage() {
                                   : file.uploadStatus === "error"
                                     ? file.message
                                     : file.processingStatus === "processed"
-                                      ? `${file.extractedTextLength.toLocaleString()} characters extracted. ${file.message}`
+                                      ? `${file.extractionMethod === "ocr" ? "OCR" : "PDF text"} · ${file.extractedTextLength.toLocaleString()} characters extracted. ${file.message}`
                                       : file.processingStatus === "unreadable"
                                         ? file.message
                                         : `Text extraction failed. ${file.message}`}
                               </span>
+                              {file.warning && (
+                                <span className="upload-warning" role="status">
+                                  Warning: {file.warning}
+                                </span>
+                              )}
                               {file.verificationStatus && (
                                 <span
                                   className={`verification-status verification-status-${file.verificationStatus}`}
@@ -1064,8 +1150,8 @@ export default function LegalAssistancePage() {
           {isAnalyzing ? (
             <div className="analysis-loading" role="status">
               <span className="loading-spinner" aria-hidden="true" />
-              <h2>Preparing the preliminary assessment…</h2>
-              <p>PDF text extraction has finished. No legal relevance analysis or authenticity verification is performed.</p>
+              <h2>Updating your case summary…</h2>
+              <p>Refreshing retrieved legal information and next steps with the selected document summaries. Extracted text may contain OCR errors; documents are not authenticated or legally validated.</p>
             </div>
           ) : (
             <>
@@ -1079,7 +1165,7 @@ export default function LegalAssistancePage() {
               </div>
               <div className="sample-alert" role="note">
                 <span aria-hidden="true">ⓘ</span>
-                <span><strong>Document checks are preliminary and based on extractable PDF text.</strong> They do not verify authenticity, signatures, legal validity, or whether the document proves your claim. Please review the uploaded documents yourself. Scanned PDFs may have no extractable text; OCR is not performed.</span>
+                <span><strong>Document checks are preliminary and based on extracted text.</strong> They do not verify authenticity, signatures, legal validity, or whether the document proves your claim. OCR may misread content; please compare extracted text with the original and review the uploaded documents yourself.</span>
               </div>
               <article className="result-card result-wide">
                 <div className="result-label">DOCUMENT STATUS</div>
@@ -1090,11 +1176,12 @@ export default function LegalAssistancePage() {
                       <strong>{file.name} — {file.documentType}</strong>
                       <span>
                         {file.processingStatus === "processed"
-                          ? `Text extracted (${file.extractedTextLength.toLocaleString()} characters) · not analyzed for legal relevance · authenticity not verified`
+                          ? `${file.extractionMethod === "ocr" ? "OCR" : "PDF text"} ${file.extractionStatus === "partial" ? "partially extracted" : "extracted"} (${file.extractedTextLength.toLocaleString()} characters) · not analyzed for legal relevance · authenticity not verified`
                           : file.processingStatus === "unreadable"
                             ? `Unreadable: ${file.message}`
                             : `Text extraction failed: ${file.message}`}
                       </span>
+                      {file.warning && <span><strong>Warning:</strong> {file.warning}</span>}
                       <span className={`verification-status verification-status-${file.verificationStatus ?? "unreadable"}`}>
                         <strong>{getVerificationLabel(file.verificationStatus ?? "unreadable")}</strong>
                         {" · "}
@@ -1161,7 +1248,7 @@ export default function LegalAssistancePage() {
                 </article>
                 <article className="result-card result-wide guidance-card">
                   <div className="result-label">LIMITATIONS AND DISCLAIMER</div>
-                  <p className="result-body">This preliminary checklist and document-readiness score do not establish whether a legal claim will succeed. PDF text extraction does not verify document authenticity. A qualified legal professional must review the evidence and advise on rights, deadlines, costs, and process.</p>
+                  <p className="result-body">This preliminary checklist and document-readiness score do not establish whether a legal claim will succeed. PDF text extraction and OCR do not verify document authenticity. A qualified legal professional must review the evidence and advise on rights, deadlines, costs, and process.</p>
                 </article>
               </div>
               <div className="workflow-actions workflow-actions-between">
@@ -1189,7 +1276,7 @@ export default function LegalAssistancePage() {
           </div>
           <div className="sample-alert" role="note">
             <span aria-hidden="true">ⓘ</span>
-            <span><strong>Initial document processing.</strong> This application extracts text from PDFs but does not assess legal relevance, perform OCR, or verify authenticity.</span>
+            <span><strong>Initial document processing.</strong> This application extracts embedded PDF text and uses OCR for scanned PDFs and supported images. OCR may be inaccurate. Extracted previews are not a document-relevance determination and do not verify authenticity or legal validity.</span>
           </div>
           <div className="results-grid">
             <article className="result-card">
@@ -1200,9 +1287,63 @@ export default function LegalAssistancePage() {
             <article className="result-card">
               <div className="result-label">IDENTIFIED CATEGORY</div>
               <p className="result-body"><span className="category-tag">{getCategoryLabel(issueAnalysis?.category)}</span></p>
-              <h3 className="summary-simple-language-title">In simple language</h3>
-              <p className="result-body">{issueExplanation}</p>
+              <h3 className="summary-simple-language-title">Case summary</h3>
+              <p className="result-body">{issueAnalysis?.caseSummary}</p>
+              <p className="result-body"><strong>AI status:</strong> {issueAnalysis?.llmStatus === "generated" ? "AI-generated explanation" : "No generated explanation; source records are shown when available"}</p>
+              <p className="result-body">{issueAnalysis?.llmMessage}</p>
               <p className="result-body"><strong>Suggested documents:</strong> {issueAnalysis?.requiredDocuments.length ? issueAnalysis.requiredDocuments.join("; ") : "The demo did not identify a document checklist."}</p>
+            </article>
+            <article className="result-card result-wide">
+              <div className="result-label">RELEVANT LEGAL PROVISIONS · RETRIEVED SOURCES</div>
+              <p className="result-body">Citations and source links below come from the curated legal knowledge base. Explanations are generated separately and are not themselves official statutory text.</p>
+              <p className="result-body"><strong>How they may relate:</strong> {issueAnalysis?.legalRelevance}</p>
+              {issueAnalysis?.legalProvisions.length ? (
+                <ul className="analysis-file-list">
+                  {issueAnalysis.legalProvisions.map((provision) => (
+                    <li key={provision.documentId}>
+                      <strong>{provision.citation}</strong>
+                      <span>{provision.title} · Section {provision.section} · {provision.jurisdiction}</span>
+                      <span>{provision.explanation || "No AI-generated explanation is available for this retrieved provision."}</span>
+                      <a href={provision.sourceUrl} target="_blank" rel="noreferrer">
+                        Official source: {provision.sourceUrl}
+                      </a>
+                      <details>
+                        <summary>View retrieved source text</summary>
+                        <p className="result-body">{provision.text}</p>
+                      </details>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="result-body">No verified legal provisions were retrieved for this issue. No provision-specific explanation or citation is provided.</p>
+              )}
+            </article>
+            {issueAnalysis?.documentInformation.length ? (
+              <article className="result-card result-wide">
+                <div className="result-label">DOCUMENT / EVIDENCE INFORMATION</div>
+                <p className="result-body">Document metadata and a text preview of up to 1,200 characters per file were supplied to the AI request. Extraction status does not establish relevance, authenticity, or legal validity.</p>
+                <ul className="analysis-file-list">
+                  {issueAnalysis.documentInformation.map((document) => (
+                    <li key={`${document.name}-${document.documentType}`}>
+                      <strong>{document.name}{document.documentType ? ` · ${document.documentType}` : ""}</strong>
+                      <span>Extraction: {document.extractionStatus} · {document.textLength.toLocaleString()} characters extracted · document type check: {document.verificationStatus ?? "not available"}</span>
+                      {document.warning && <span><strong>Warning:</strong> {document.warning}</span>}
+                    </li>
+                  ))}
+                </ul>
+              </article>
+            ) : null}
+            <article className="result-card result-wide">
+              <div className="result-label">MISSING INFORMATION</div>
+              {issueAnalysis?.missingInformation.length ? (
+                <ul className="next-step-list">
+                  {issueAnalysis.missingInformation.map((item, index) => (
+                    <li key={`${index}-${item}`}>{item}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="result-body">No missing-information review was returned.</p>
+              )}
             </article>
             <article className="result-card result-wide">
               <div className="result-label">DOCUMENTS RECEIVED AND STILL MISSING</div>
@@ -1233,12 +1374,15 @@ export default function LegalAssistancePage() {
               <p className="result-body"><strong>Mismatched ({readiness.mismatch}):</strong> {readiness.documents.mismatch.length ? readiness.documents.mismatch.join("; ") : "None."}</p>
               <p className="result-body"><strong>Unreadable ({readiness.unreadable}):</strong> {readiness.documents.unreadable.length ? readiness.documents.unreadable.join("; ") : "None."}</p>
               <p className="result-body"><strong>Still missing ({readiness.missing}):</strong> {missingRecommendedDocuments.length ? missingRecommendedDocuments.join("; ") : relevantDocuments.length ? "None." : "None recommended."}</p>
-              <p className="result-body"><strong>Documents received ({selectedFiles.length}):</strong> {selectedFiles.length ? selectedFiles.map((file) => `${file.name} (${file.documentType})`).join("; ") : "None."}</p>
+              <p className="result-body"><strong>Documents received ({selectedFiles.length}):</strong> {selectedFiles.length ? selectedFiles.map((file) => `${file.name} (${file.documentType}; ${file.extractionMethod === "ocr" ? "OCR" : "PDF text"})`).join("; ") : "None."}</p>
               <p className="result-body"><strong>Selected requirements received ({completedRequirements.length}/{available.length}):</strong> {completedRequirements.length ? completedRequirements.join("; ") : "None"}.</p>
               <p className="result-body"><strong>Still missing for your selections:</strong> {missingRequirements.length ? missingRequirements.join("; ") : available.length ? "No selected document type is missing an upload." : "You did not select any document types as available."}</p>
               <p className="result-body"><strong>Not selected as available:</strong> {missing.length ? missing.join("; ") : "None."} Received documents are not necessarily readable or relevant evidence.</p>
               {selectedFiles.some((file) => file.processingStatus === "unreadable") && (
                 <p className="result-body"><strong>Unreadable documents:</strong> {selectedFiles.filter((file) => file.processingStatus === "unreadable").map((file) => `${file.name}: ${file.message}`).join("; ")}.</p>
+              )}
+              {selectedFiles.some((file) => file.warning) && (
+                <p className="result-body"><strong>Extraction warnings:</strong> {selectedFiles.filter((file) => file.warning).map((file) => `${file.name}: ${file.warning}`).join("; ")}.</p>
               )}
               {retainedFiles.length > 0 && (
                 <p className="result-body"><strong>Retained for deselected document types:</strong> {retainedFiles.map((file) => `${file.name} (${file.documentType})`).join("; ")}. These files are preserved in this page&apos;s state and are not counted toward current requirements.</p>
@@ -1252,7 +1396,7 @@ export default function LegalAssistancePage() {
             </article>
             <article className="result-card result-wide">
               <div className="result-label">DOCUMENT ANALYSIS FINDINGS</div>
-              <p className="result-body">Text was extracted from readable PDFs, but no legal relevance analysis was performed. A successful extraction does not establish that a document supports a claim, and authenticity has not been independently verified. No OCR was performed on scanned documents.</p>
+              <p className="result-body">Document type checks are preliminary and based on extracted text. The system does not determine whether an individual document is relevant evidence, prove an allegation, or verify authenticity or legal validity. OCR may contain errors.</p>
             </article>
             <article className="result-card result-featured">
               <div className="result-label">LEGAL OUTCOME</div>
@@ -1275,6 +1419,15 @@ export default function LegalAssistancePage() {
               )}
               <p className="result-body"><strong>API disclaimer:</strong> {issueAnalysis?.disclaimer}</p>
               <p className="result-body">The document-readiness score is not a legal-outcome prediction. Duration and cost are not estimated; consult a qualified legal professional familiar with the jurisdiction and dispute.</p>
+            </article>
+            <article className="result-card result-wide">
+              <div className="result-label">LIMITATIONS AND DISCLAIMER</div>
+              <ul className="next-step-list">
+                {issueAnalysis?.limitations.map((item, index) => (
+                  <li key={`${index}-${item}`}>{item}</li>
+                ))}
+              </ul>
+              <p className="result-body">{issueAnalysis?.disclaimer}</p>
             </article>
           </div>
           <div className="summary-actions">

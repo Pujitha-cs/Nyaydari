@@ -2,6 +2,23 @@
 venv/
 __pycache__/
 *.py[cod]
-models/*.joblib
 reports/*.json
 !reports/classifier_evaluation.json
+# Python test and cache files
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# TypeScript generated files
+*.tsbuildinfo
+
+# OCR language data (downloaded by Tesseract.js)
+*.traineddata
+
+# Build and deployment output
+coverage/
+.vercel/
+
+# Dataset source files pending review
+dataset-preparation/sources/nandi/
+dataset-preparation/reports/

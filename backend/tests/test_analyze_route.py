@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -8,8 +9,35 @@ from pydantic import ValidationError
 
 from app.api.routes import analyze_issue
 from app.main import app
-from app.schemas import AnalyzeRequest
+from app.schemas import AnalyzeRequest, DocumentContext
 from services.classifier import Classification
+from services.llm import LLMServiceError
+
+
+CONSUMER_RECORD = {
+    "document_id": "consumer-test-section-35",
+    "title": "Synthetic test source",
+    "citation": "Synthetic test citation",
+    "section": "test section",
+    "source_url": "https://example.gov.in/test-source",
+    "jurisdiction": "India",
+    "text": "Synthetic source text for an isolated route test.",
+}
+
+VALID_LLM_RESPONSE = json.dumps(
+    {
+        "issue_summary": "The buyer reports receiving a defective product.",
+        "legal_relevance": "The retrieved record may be relevant to the described issue, but it does not establish a violation.",
+        "provision_explanations": [
+            {
+                "document_id": "consumer-test-section-35",
+                "explanation": "This provision describes a possible complaint-filing route.",
+            }
+        ],
+        "missing_information": ["When was the product purchased?"],
+        "recommended_next_steps": ["Keep the order record and written communications."],
+    }
+)
 
 
 def asgi_request(path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
@@ -61,6 +89,14 @@ def asgi_request(path: str, payload: dict[str, object]) -> tuple[int, dict[str, 
 
 
 class AnalyzeRouteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.llm_environment = patch.dict(
+            os.environ,
+            {"LLM_ENDPOINT_URL": "", "LLM_API_KEY": ""},
+        )
+        self.llm_environment.start()
+        self.addCleanup(self.llm_environment.stop)
+
     def test_passes_complaint_text_to_classifier(self) -> None:
         complaint = "My employer has withheld my salary."
         with patch(
@@ -104,8 +140,8 @@ class AnalyzeRouteTests(unittest.TestCase):
 
         self.assertEqual(response.category, "consumer")
         self.assertNotEqual(response.category, "Mock analysis")
-        self.assertIn("classification only", response.explanation)
-        self.assertIn("not implemented", response.explanation)
+        self.assertEqual(response.llmStatus, "not_configured")
+        self.assertIn("not configured", response.llmMessage)
 
     def test_returns_recommendations_for_each_predicted_category(self) -> None:
         expected_first_document = {
@@ -143,6 +179,155 @@ class AnalyzeRouteTests(unittest.TestCase):
         self.assertEqual(response.nextSteps, [])
         self.assertIn("more details", response.identifiedIssue)
         self.assertIn("not professional legal advice", response.disclaimer)
+
+    def test_returns_retrieved_citations_and_validated_generated_explanation(self) -> None:
+        with (
+            patch(
+                "app.api.routes.classify_issue",
+                return_value=Classification("consumer", 0.81),
+            ),
+            patch(
+                "app.api.routes.retrieve_legal_knowledge",
+                return_value=[CONSUMER_RECORD],
+            ),
+            patch(
+                "app.api.routes.generate_analysis",
+                return_value=VALID_LLM_RESPONSE,
+            ) as generate,
+        ):
+            response = asyncio.run(
+                analyze_issue(AnalyzeRequest(issue="My mobile phone arrived defective."))
+            )
+
+        generate.assert_called_once()
+        self.assertEqual(response.llmStatus, "generated")
+        self.assertEqual(
+            response.legalProvisions[0].citation,
+            CONSUMER_RECORD["citation"],
+        )
+        self.assertEqual(
+            response.legalProvisions[0].sourceUrl,
+            CONSUMER_RECORD["source_url"],
+        )
+        self.assertEqual(
+            response.legalProvisions[0].explanation,
+            "This provision describes a possible complaint-filing route.",
+        )
+        self.assertEqual(
+            response.caseSummary,
+            "The buyer reports receiving a defective product.",
+        )
+
+    def test_sends_available_document_preview_and_returns_metadata(self) -> None:
+        document = DocumentContext(
+            name="receipt.pdf",
+            documentType="Receipt",
+            extractionStatus="success",
+            verificationStatus="matched",
+            textPreview="Synthetic receipt preview.",
+            textLength=2400,
+        )
+        with (
+            patch(
+                "app.api.routes.classify_issue",
+                return_value=Classification("consumer", 0.81),
+            ),
+            patch(
+                "app.api.routes.retrieve_legal_knowledge",
+                return_value=[CONSUMER_RECORD],
+            ),
+            patch(
+                "app.api.routes.generate_analysis",
+                return_value=VALID_LLM_RESPONSE,
+            ) as generate,
+        ):
+            response = asyncio.run(
+                analyze_issue(
+                    AnalyzeRequest(
+                        issue="My mobile phone arrived defective.",
+                        documents=[document],
+                    )
+                )
+            )
+
+        prompt = generate.call_args.args[0]
+        self.assertIn("Synthetic receipt preview.", prompt)
+        self.assertEqual(response.documentInformation[0].name, "receipt.pdf")
+        self.assertEqual(response.documentInformation[0].textLength, 2400)
+
+    def test_empty_retrieval_does_not_call_llm_or_invent_citations(self) -> None:
+        with (
+            patch(
+                "app.api.routes.classify_issue",
+                return_value=Classification("consumer", 0.81),
+            ),
+            patch("app.api.routes.retrieve_legal_knowledge", return_value=[]),
+            patch("app.api.routes.generate_analysis") as generate,
+        ):
+            response = asyncio.run(
+                analyze_issue(AnalyzeRequest(issue="A consumer complaint with no match."))
+            )
+
+        generate.assert_not_called()
+        self.assertEqual(response.legalProvisions, [])
+        self.assertEqual(response.llmStatus, "not_used")
+        self.assertIn("No verified legal provisions", response.legalRelevance)
+
+    def test_qwen_timeout_returns_grounded_fallback(self) -> None:
+        with (
+            patch(
+                "app.api.routes.classify_issue",
+                return_value=Classification("consumer", 0.81),
+            ),
+            patch(
+                "app.api.routes.retrieve_legal_knowledge",
+                return_value=[CONSUMER_RECORD],
+            ),
+            patch(
+                "app.api.routes.generate_analysis",
+                side_effect=LLMServiceError(
+                    "unavailable",
+                    "The Qwen endpoint could not be reached or timed out.",
+                ),
+            ),
+        ):
+            response = asyncio.run(
+                analyze_issue(AnalyzeRequest(issue="My mobile phone arrived defective."))
+            )
+
+        self.assertTrue(response.success)
+        self.assertEqual(response.llmStatus, "unavailable")
+        self.assertIn("AI service", response.llmMessage)
+        self.assertNotIn("Qwen", response.llmMessage)
+        self.assertEqual(response.legalProvisions[0].citation, CONSUMER_RECORD["citation"])
+        self.assertTrue(response.nextSteps)
+
+    def test_incomplete_qwen_response_uses_fallback_without_citations_from_model(self) -> None:
+        with (
+            patch(
+                "app.api.routes.classify_issue",
+                return_value=Classification("consumer", 0.81),
+            ),
+            patch(
+                "app.api.routes.retrieve_legal_knowledge",
+                return_value=[CONSUMER_RECORD],
+            ),
+            patch(
+                "app.api.routes.generate_analysis",
+                return_value='{"issue_summary":"A buyer has a concern."}',
+            ),
+        ):
+            response = asyncio.run(
+                analyze_issue(AnalyzeRequest(issue="My mobile phone arrived defective."))
+            )
+
+        self.assertTrue(response.success)
+        self.assertEqual(response.llmStatus, "invalid_response")
+        self.assertEqual(response.legalProvisions[0].citation, CONSUMER_RECORD["citation"])
+        self.assertEqual(
+            response.legalProvisions[0].sourceUrl,
+            CONSUMER_RECORD["source_url"],
+        )
 
     def test_missing_model_returns_service_unavailable_error(self) -> None:
         with patch(
@@ -208,6 +393,14 @@ class AnalyzeApiRegressionTests(unittest.TestCase):
             "Receipt, invoice, or order confirmation",
         ),
     )
+
+    def setUp(self) -> None:
+        self.llm_environment = patch.dict(
+            os.environ,
+            {"LLM_ENDPOINT_URL": "", "LLM_API_KEY": ""},
+        )
+        self.llm_environment.start()
+        self.addCleanup(self.llm_environment.stop)
 
     def test_complaint_categories_checklists_and_next_steps(self) -> None:
         for issue, expected_category, expected_document in self.examples:
