@@ -6,7 +6,8 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 TOPICS = {
-    "deposit": r"deposit|refund of advance",
+    "deposit": r"deposit|refund of advance|advance for",
+    "product": r"(mobile |smart)?phones?|mobiles?|laptops?|television|fridge|refrigerator|washing machine|appliances?|product",
     "rent": r"rent(al|ed)?|lease|tenan(t|cy)|landlord",
     "repair": r"repairs?|leak\w*|damage[ds]?|mou?ld|maintenance|seepage",
     "eviction": r"evict\w*|vacat\w*",

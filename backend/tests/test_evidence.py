@@ -41,6 +41,13 @@ class EvidenceTests(unittest.TestCase):
         wrong = assess_evidence(COMPLAINT, [TYPE], [document(GOOD["text"], "mismatch")])
         self.assertEqual(wrong["readiness"], 0)
 
+    def test_product_invoice_matches_phone_complaint(self):
+        complaint = "The mobile phone I bought stopped working and the seller refuses to refund me."
+        invoice = document("Tax invoice dated 05/06/2025. Seller ABC Mobiles. Customer Sita. "
+                           "Samsung smartphone, total Rs 18,999. One year warranty.")
+        result = assess_evidence(complaint, [TYPE], [invoice])["documents"][0]
+        self.assertNotEqual(result["relevance"], "not_relevant")
+
     def test_route_handler(self):
         payload = EvidenceRequest(complaint=COMPLAINT, requiredDocuments=[TYPE], documents=[GOOD])
         self.assertGreater(assess_uploaded_evidence(payload)["readiness"], 0)
